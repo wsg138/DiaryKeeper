@@ -117,6 +117,8 @@ purge:
 # Periodic persistence for player diary IDs and queued deliveries.
 storage:
   save-interval-ticks: 1200
+  # Test-only diagnostics: report capture phases and write time for every attempted save.
+  log-snapshot-phases: false
 
 debug:
   performance:
