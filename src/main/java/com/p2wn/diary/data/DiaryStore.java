@@ -46,7 +46,8 @@ public final class DiaryStore {
     public enum DurableQueueResult { SAVED, ALREADY_QUEUED, SAVE_FAILED, PLUGIN_DISABLED }
 
     record SnapshotMetrics(int playerRecords, int trackedRecords, int deliveryRecords,
-                           int purgeRecords, long elapsedNanos, long encodingNanos,
+                           int purgeRecords, long elapsedNanos, long recordWalkNanos,
+                           long snapshotCopyNanos, long encodingNanos, long cacheMaintenanceNanos,
                            long cacheHits, long encodings) { }
 
     private static final class PlayerRecord {
@@ -1292,7 +1293,11 @@ public final class DiaryStore {
         data.set("lastWorldUid", lastWorldUid);
         data.set("advancementEvidenceResetAfter", advancementEvidenceResetAfter);
 
+        long walksStarted = System.nanoTime();
+        long copyIncludingEncoding = 0L;
+        int deliveryCount = 0;
         for (Map.Entry<UUID, PlayerRecord> entry : records.entrySet()) {
+            long copyStarted = System.nanoTime();
             String playerKey = entry.getKey().toString();
             PlayerRecord record = entry.getValue();
 
@@ -1314,6 +1319,7 @@ public final class DiaryStore {
             }
             int deliveryIndex = 0;
             for (PendingDelivery delivery : record.pendingDeliveries) {
+                deliveryCount++;
                 String basePath = "pendingDeliveries." + playerKey + "." + deliveryIndex++;
                 data.set(basePath + ".reason", delivery.reason().name());
                 data.set(basePath + ".itemBase64", itemCache.delivery(entry.getKey(), delivery.token(), delivery.item()));
@@ -1333,18 +1339,22 @@ public final class DiaryStore {
                 data.set(basePath + ".locationType", pendingRemoval.locationType().name());
                 data.set(basePath + ".holderUuid", pendingRemoval.holderUuid() == null ? null : pendingRemoval.holderUuid().toString());
             }
+            copyIncludingEncoding += System.nanoTime() - copyStarted;
         }
 
         for (PlayerIdentity identity : identities.values()) {
+            long copyStarted = System.nanoTime();
             String base = "identities." + identity.uuid();
             data.set(base + ".name", identity.currentName());
             data.set(base + ".aliases", identity.aliases().stream().toList());
             data.set(base + ".lastSeen", identity.lastSeen());
             data.set(base + ".xuid", identity.xuid());
             data.set(base + ".platform", identity.platform());
+            copyIncludingEncoding += System.nanoTime() - copyStarted;
         }
 
         for (Map.Entry<String, DiaryRecordState> entry : diaryRecords.entrySet()) {
+            long copyStarted = System.nanoTime();
             String diaryId = entry.getKey();
             DiaryRecordState state = entry.getValue();
             String basePath = "trackedDiaries." + diaryId;
@@ -1360,36 +1370,61 @@ public final class DiaryStore {
                 ConfigurationSection locationSection = data.createSection(basePath + ".locations." + i);
                 state.locations.get(i).writeTo(locationSection);
             }
+            copyIncludingEncoding += System.nanoTime() - copyStarted;
         }
 
         for (PurgeOperation operation : purgeOperations.values()) {
+            long copyStarted = System.nanoTime();
             writePurgeOperation(data, operation);
+            copyIncludingEncoding += System.nanoTime() - copyStarted;
         }
 
+        // Record bodies include nested traversal; recordWalk measures only top-level iteration.
+        long retainStarted = System.nanoTime();
+        long walkNanos = retainStarted - walksStarted - copyIncludingEncoding;
         itemCache.retain(diaryRecords.keySet(), liveDeliveryTokens, purgeOperations.keySet());
-        recentSnapshotMetrics = new SnapshotMetrics(records.size(), diaryRecords.size(),
-                liveDeliveryTokens.size(), purgeOperations.size(), System.nanoTime() - started,
-                itemCache.encodingNanos() - encodedBefore,
-                itemCache.hits() - hitsBefore, itemCache.misses() - missesBefore);
-        if (recentSnapshotMetrics.elapsedNanos() >= SLOW_SNAPSHOT_NANOS) {
-            plugin.getLogger().warning("Slow diary snapshot: players=" + recentSnapshotMetrics.playerRecords()
-                    + " tracked=" + recentSnapshotMetrics.trackedRecords()
-                    + " deliveries=" + recentSnapshotMetrics.deliveryRecords()
-                    + " purges=" + recentSnapshotMetrics.purgeRecords()
-                    + " elapsedMs=" + recentSnapshotMetrics.elapsedNanos() / 1_000_000L
-                    + " encodings=" + recentSnapshotMetrics.encodings());
+        long finished = System.nanoTime();
+        long encodingNanos = itemCache.encodingNanos() - encodedBefore;
+        SnapshotMetrics metrics = new SnapshotMetrics(records.size(), diaryRecords.size(), deliveryCount,
+                purgeOperations.size(), finished - started, walkNanos, copyIncludingEncoding - encodingNanos,
+                encodingNanos, finished - retainStarted, itemCache.hits() - hitsBefore, itemCache.misses() - missesBefore);
+        recentSnapshotMetrics = metrics;
+        int version = currentDirtyVersion();
+        FileConfiguration config = plugin.getConfig();
+        boolean logPhases = config != null && config.getBoolean("storage.log-snapshot-phases");
+        if (metrics.elapsedNanos() >= SLOW_SNAPSHOT_NANOS) {
+            plugin.getLogger().warning("Slow diary snapshot: " + describeSnapshot(version, metrics));
         }
-        return new SaveSnapshot(data, currentDirtyVersion());
+        return new SaveSnapshot(data, version, metrics, logPhases);
+    }
+
+    private static String describeSnapshot(int version, SnapshotMetrics metrics) {
+        return "players=" + metrics.playerRecords()
+                + " tracked=" + metrics.trackedRecords()
+                + " deliveries=" + metrics.deliveryRecords()
+                + " purges=" + metrics.purgeRecords()
+                + " elapsedMs=" + metrics.elapsedNanos() / 1_000_000L
+                + " encodings=" + metrics.encodings()
+                + " version=" + version
+                + " snapshotUs=" + metrics.elapsedNanos() / 1_000L
+                + " recordWalkUs=" + metrics.recordWalkNanos() / 1_000L
+                + " snapshotCopyUs=" + metrics.snapshotCopyNanos() / 1_000L
+                + " itemEncodeUs=" + metrics.encodingNanos() / 1_000L
+                + " cacheMaintenanceUs=" + metrics.cacheMaintenanceNanos() / 1_000L
+                + " cacheHits=" + metrics.cacheHits();
     }
 
     private void saveSnapshot(SaveSnapshot snapshot, CompletableFuture<Void> future, boolean blocking) {
         boolean success = false;
+        long writeStarted = System.nanoTime();
+        long writeNanos = 0L;
         try {
             if (persistenceWriter == null) {
                 writeAtomically(snapshot.data());
             } else {
                 persistenceWriter.write(snapshot.data());
             }
+            writeNanos = System.nanoTime() - writeStarted;
             success = true;
             if (performanceMonitor != null) {
                 performanceMonitor.yamlSaveFlushed();
@@ -1400,6 +1435,7 @@ public final class DiaryStore {
             }
             plugin.getLogger().warning("Failed to save diaries.yml" + (blocking ? " during blocking flush" : "") + ": " + ex.getMessage());
         } finally {
+            if (!success) writeNanos = System.nanoTime() - writeStarted;
             synchronized (stateLock) {
                 if (success && dirtyVersion == snapshot.version()) {
                     dirty = false;
@@ -1418,6 +1454,10 @@ public final class DiaryStore {
                 } else {
                     future.completeExceptionally(new IOException("diaries.yml save failed"));
                 }
+            }
+            if (snapshot.logPhases()) {
+                plugin.getLogger().info("Diary snapshot phases: " + describeSnapshot(snapshot.version(), snapshot.metrics())
+                        + " writeUs=" + writeNanos / 1_000L + " blocking=" + blocking + " success=" + success);
             }
             if (success && blocking) {
                 plugin.getLogger().info("DiaryKeeper diaries.yml flush completed during blocking flush.");
@@ -1959,7 +1999,7 @@ public final class DiaryStore {
         return section.getItemStack(legacyPath);
     }
 
-    private record SaveSnapshot(FileConfiguration data, int version) {}
+    private record SaveSnapshot(FileConfiguration data, int version, SnapshotMetrics metrics, boolean logPhases) {}
 
     @FunctionalInterface
     interface PersistenceWriter {
