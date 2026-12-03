@@ -115,3 +115,47 @@ diagnostics were assessed one by one for this PR:
 
 These local tool diagnostics do **not** establish a hosted Codacy result.
 Every hosted finding must be reviewed individually before merge.
+
+## Large-state snapshot diagnosis and A/B validation
+
+When every item encoding is already cached, constructing the YAML snapshot is
+still main-thread work. The synthetic large-state fixture found that filling
+the output sections, not encoding items or writing the file, dominated the
+cached capture. The optimization writes common player and tracked-diary
+fields against their existing sections instead of traversing the same
+absolute paths for each field. It does not change file format, item encoding,
+cache ownership, autosave scheduling, or the async/durable writer.
+
+The first commit in this change is a diagnostics-only comparison point; its
+parent is the unchanged 1.4.12 source baseline. Use the exact installed JAR as
+a separate control if available, and check its hash before treating a rebuilt
+JAR as identical. On a disposable Paper staging server, enable
+`storage.log-snapshot-phases: true` for the diagnostics-only and optimized
+builds. Leave the setting off for routine operation. Each completed write
+then produces one line combining the capture counts with the measured write
+time, including saves under 20ms:
+
+- `recordWalkUs` measures top-level record iteration.
+- `snapshotCopyUs` includes copying fields into the YAML tree, nested
+  collection iteration, and cache lookups, but excludes item encoding.
+- `itemEncodeUs` measures item encoding inside this capture. Periodic warmup
+  can encode on earlier ticks; zero here means zero **during capture**, not
+  necessarily across the entire autosave.
+- `cacheMaintenanceUs` measures stale-encoding cleanup. `snapshotUs` also
+  includes minor setup overhead. `writeUs` measures YAML serialization and
+  file output/rename on the writer, separately from capture. The
+  `blocking` field identifies lifecycle saves that intentionally use the
+  blocking path instead of the async writer.
+
+Restore the same disposable data directory for each run. Record the first
+dirty startup capture if one occurs; a clean load need not trigger a save.
+Then record repeated warmed saves and a save after an actual diary edit.
+Compare multiple samples with similar record counts and separate blocking
+from periodic saves. Restart after saving and verify the changed content,
+unchanged content, and existing pending deliveries before considering any
+production rollout. Do not infer a tick-time gain from local benchmarks.
+
+For a standalone fixture, run `mvn -B -ntp -Dtest=DiarySnapshotPhaseTest test`.
+Its 2,325-player, 2,344-diary, seven-delivery CPU fixture uses a stub item
+encoder and no disk writes. A separate restart test uses the production item
+codec and writer with a small isolated fixture.

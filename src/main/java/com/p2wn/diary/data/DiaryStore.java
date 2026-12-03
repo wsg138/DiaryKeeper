@@ -1296,26 +1296,29 @@ public final class DiaryStore {
         long walksStarted = System.nanoTime();
         long copyIncludingEncoding = 0L;
         int deliveryCount = 0;
+        ConfigurationSection players = null;
         for (Map.Entry<UUID, PlayerRecord> entry : records.entrySet()) {
             long copyStarted = System.nanoTime();
             String playerKey = entry.getKey().toString();
             PlayerRecord record = entry.getValue();
 
-            if (record.diaryId != null) {
-                data.set("players." + playerKey + ".id", record.diaryId);
-            }
-            if (record.issuedAt != null) {
-                data.set("players." + playerKey + ".issuedAt", record.issuedAt);
-            }
-            if (record.advancementEvidenceInitialized) {
-                DiaryAdvancementEvidence evidence = record.advancementEvidence;
-                String base = "players." + playerKey + ".advancements.";
-                data.set(base + "received", evidence.received());
-                data.set(base + "edits", evidence.edits());
-                data.set(base + "destructionAttempts", evidence.destructionAttempts());
-                data.set(base + "voidReturns", evidence.voidReturns());
-                data.set(base + "containerAttempts", evidence.containerAttempts());
-                data.set(base + "groundPickups", evidence.groundPickups());
+            // Reuse YAML sections rather than splitting/walking the whole path for each field.
+            // Delivery-only records must not create an empty section in players.
+            if (record.diaryId != null || record.issuedAt != null || record.advancementEvidenceInitialized) {
+                if (players == null) players = data.createSection("players");
+                ConfigurationSection player = players.createSection(playerKey);
+                player.set("id", record.diaryId);
+                player.set("issuedAt", record.issuedAt);
+                if (record.advancementEvidenceInitialized) {
+                    DiaryAdvancementEvidence evidence = record.advancementEvidence;
+                    ConfigurationSection advancements = player.createSection("advancements");
+                    advancements.set("received", evidence.received());
+                    advancements.set("edits", evidence.edits());
+                    advancements.set("destructionAttempts", evidence.destructionAttempts());
+                    advancements.set("voidReturns", evidence.voidReturns());
+                    advancements.set("containerAttempts", evidence.containerAttempts());
+                    advancements.set("groundPickups", evidence.groundPickups());
+                }
             }
             int deliveryIndex = 0;
             for (PendingDelivery delivery : record.pendingDeliveries) {
@@ -1353,22 +1356,31 @@ public final class DiaryStore {
             copyIncludingEncoding += System.nanoTime() - copyStarted;
         }
 
+        ConfigurationSection tracked = diaryRecords.isEmpty() ? null : data.createSection("trackedDiaries");
         for (Map.Entry<String, DiaryRecordState> entry : diaryRecords.entrySet()) {
             long copyStarted = System.nanoTime();
             String diaryId = entry.getKey();
             DiaryRecordState state = entry.getValue();
-            String basePath = "trackedDiaries." + diaryId;
-            data.set(basePath + ".ownerUuid", state.ownerUuid == null ? null : state.ownerUuid.toString());
-            data.set(basePath + ".ownerName", state.ownerName);
-            data.set(basePath + ".snapshotBase64", state.snapshot == null ? null : itemCache.tracked(diaryId, state.snapshot));
-            data.set(basePath + ".snapshotUpdatedAt", state.snapshotUpdatedAt);
-            if (state.location != null) {
-                ConfigurationSection locationSection = data.createSection(basePath + ".location");
-                state.location.writeTo(locationSection);
+            if (diaryId.isEmpty() || diaryId.indexOf(data.options().pathSeparator()) >= 0) {
+                writeTrackedDiaryUsingLegacyPath(data, diaryId, state);
+                copyIncludingEncoding += System.nanoTime() - copyStarted;
+                continue;
             }
-            for (int i = 0; i < state.locations.size(); i++) {
-                ConfigurationSection locationSection = data.createSection(basePath + ".locations." + i);
-                state.locations.get(i).writeTo(locationSection);
+            ConfigurationSection diary = tracked.getConfigurationSection(diaryId);
+            if (diary == null) diary = tracked.createSection(diaryId);
+            diary.set("ownerUuid", state.ownerUuid == null ? null : state.ownerUuid.toString());
+            diary.set("ownerName", state.ownerName);
+            diary.set("snapshotBase64", state.snapshot == null ? null : itemCache.tracked(diaryId, state.snapshot));
+            diary.set("snapshotUpdatedAt", state.snapshotUpdatedAt);
+            if (state.location != null) {
+                state.location.writeTo(diary.createSection("location"));
+            }
+            if (!state.locations.isEmpty()) {
+                ConfigurationSection locations = diary.getConfigurationSection("locations");
+                if (locations == null) locations = diary.createSection("locations");
+                for (int i = 0; i < state.locations.size(); i++) {
+                    state.locations.get(i).writeTo(locations.createSection(Integer.toString(i)));
+                }
             }
             copyIncludingEncoding += System.nanoTime() - copyStarted;
         }
@@ -1396,6 +1408,20 @@ public final class DiaryStore {
             plugin.getLogger().warning("Slow diary snapshot: " + describeSnapshot(version, metrics));
         }
         return new SaveSnapshot(data, version, metrics, logPhases);
+    }
+
+    /** Preserve the legacy path interpretation for unusual IDs; ordinary IDs use relative writes. */
+    private void writeTrackedDiaryUsingLegacyPath(FileConfiguration data, String diaryId, DiaryRecordState state)
+            throws IOException {
+        String base = "trackedDiaries." + diaryId;
+        data.set(base + ".ownerUuid", state.ownerUuid == null ? null : state.ownerUuid.toString());
+        data.set(base + ".ownerName", state.ownerName);
+        data.set(base + ".snapshotBase64", state.snapshot == null ? null : itemCache.tracked(diaryId, state.snapshot));
+        data.set(base + ".snapshotUpdatedAt", state.snapshotUpdatedAt);
+        if (state.location != null) state.location.writeTo(data.createSection(base + ".location"));
+        for (int i = 0; i < state.locations.size(); i++) {
+            state.locations.get(i).writeTo(data.createSection(base + ".locations." + i));
+        }
     }
 
     private static String describeSnapshot(int version, SnapshotMetrics metrics) {
