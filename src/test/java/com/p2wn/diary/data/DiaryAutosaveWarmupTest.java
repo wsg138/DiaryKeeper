@@ -214,6 +214,24 @@ class DiaryAutosaveWarmupTest {
     }
 
     @Test
+    void durableContinuationFailsIfPluginDisablesBeforeMainThreadCapture() {
+        Harness harness = new Harness(directory);
+        UUID owner = UUID.randomUUID();
+        harness.store.queueDelivery(owner, DeliveryReason.VOID_RETURN, item(1), UUID.randomUUID());
+        var first = harness.store.flushDurably();
+        harness.store.queueDelivery(owner, DeliveryReason.VOID_RETURN, item(1), UUID.randomUUID());
+        var second = harness.store.flushDurably();
+        harness.runAsync();
+        assertDoesNotThrow(first::join);
+        assertEquals(1, harness.scheduledMain.size());
+        harness.enabled.set(false);
+        harness.runMain();
+        assertInstanceOf(java.io.IOException.class,
+                assertThrows(java.util.concurrent.CompletionException.class, second::join).getCause());
+        assertEquals(1, harness.saves.get());
+    }
+
+    @Test
     void durableFlushBypassesWarmupButDoesNotLosePendingRecords() {
         Harness harness = new Harness(directory);
         UUID owner = UUID.randomUUID();
@@ -231,6 +249,7 @@ class DiaryAutosaveWarmupTest {
     }
 
     private static final class Harness {
+        private final java.util.concurrent.atomic.AtomicBoolean enabled = new java.util.concurrent.atomic.AtomicBoolean(true);
         private final AtomicInteger encodingCount = new AtomicInteger();
         private final AtomicInteger saves = new AtomicInteger();
         private final java.util.concurrent.atomic.AtomicBoolean rejectAsync = new java.util.concurrent.atomic.AtomicBoolean();
@@ -247,6 +266,7 @@ class DiaryAutosaveWarmupTest {
             Server server = mock(Server.class);
             BukkitScheduler scheduler = mock(BukkitScheduler.class);
             FileConfiguration config = mock(FileConfiguration.class);
+            when(plugin.isEnabled()).thenAnswer(call -> enabled.get());
             when(plugin.getDataFolder()).thenReturn(path.toFile());
             when(plugin.getServer()).thenReturn(server);
             when(plugin.getConfig()).thenReturn(config);

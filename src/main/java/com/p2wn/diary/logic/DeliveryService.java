@@ -10,6 +10,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.block.ShulkerBox;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.BlockStateMeta;
@@ -23,6 +24,7 @@ import java.util.Set;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -180,8 +182,8 @@ public final class DeliveryService {
             boolean deliveryStarted = false;
             for (int index = 0; index < deliveries.size() && !deliveryStarted; index++) {
                 PendingDelivery delivery = deliveries.get(index);
-                if (hasDeliveredToken(player, delivery.token())) {
-                    confirmPresent(playerId, delivery.token());
+                if (hasDeliveredToken(player, delivery.token()) || hasReceipt(player, delivery)) {
+                    if (diaryStore.holdUnprovenQueuedDelivery(playerId, delivery.token())) flushHold(delivery.token());
                     continue;
                 }
                 if (!diaryStore.claimDelivery(playerId, delivery.token())) {
@@ -200,62 +202,139 @@ public final class DeliveryService {
         updateDeliveryQueueSize();
     }
 
-    public void reconcileClaimedDeliveries(Player player) {
-        diaryStore.getDeliveryEntries().stream()
-                .filter(entry -> entry.playerId().equals(player.getUniqueId()))
-                .filter(entry -> entry.delivery().lifecycle() == DeliveryLifecycle.CLAIMED)
-                .filter(entry -> hasDeliveredToken(player, entry.delivery().token()))
-                .forEach(entry -> confirmPresent(entry.playerId(), entry.delivery().token()));
+    /**
+     * Called only from a genuine PlayerJoinEvent, after Paper loaded player data.
+     * A marker written in the current session, a token on an old item, or saveData()
+     * returning void does not by itself prove the whole inventory insertion persisted.
+     */
+    public void reconcileLoadedDeliveries(Player player) {
+        UUID playerId = player.getUniqueId();
+        for (var entry : diaryStore.getDeliveryEntries(playerId)) {
+            PendingDelivery delivery = entry.delivery();
+            UUID token = delivery.token();
+            if (token == null || inFlightDeliveries.contains(token)) continue;
+            if (!hasReceipt(player, delivery)) {
+                if (delivery.lifecycle() == DeliveryLifecycle.CLAIMED) {
+                    holdClaim(playerId, token, "REVIEW: no receipt in reloaded player data; do not retry blindly");
+                }
+                continue;
+            }
+            if (delivery.lifecycle() != DeliveryLifecycle.DELIVERED) {
+                confirmReloadedReceipt(playerId, delivery);
+            }
+        }
     }
 
     private void persistClaimThenDeliver(UUID playerId, PendingDelivery delivery) {
+        UUID token = delivery.token();
         long callbackGeneration = generation;
-        inFlightDeliveries.add(delivery.token());
+        inFlightDeliveries.add(token);
         diaryStore.flushDurably().whenComplete((ignored, failure) -> {
             if (!plugin.isEnabled()) return;
             mainThread.execute(() -> {
-            inFlightDeliveries.remove(delivery.token());
-            if (!plugin.isEnabled() || callbackGeneration != generation) {
-                return;
-            }
-            if (failure != null) {
-                releaseClaimDurably(playerId, delivery.token(), callbackGeneration);
-                return;
-            }
-            Player player = Bukkit.getPlayer(playerId);
-            var current = diaryStore.getDeliveryEntry(delivery.token());
-            if (current == null || !current.playerId().equals(playerId)
-                    || current.delivery().lifecycle() != DeliveryLifecycle.CLAIMED
-                    || player == null || !player.isOnline()) {
-                releaseClaimDurably(playerId, delivery.token(), callbackGeneration);
-                return;
-            }
-            if (hasDeliveredToken(player, delivery.token())) {
-                confirmPresent(playerId, delivery.token());
-                return;
-            }
-            ItemStack item = delivery.item().clone();
-            stampDeliveryToken(item, delivery.token());
-            if (!player.getInventory().addItem(item).isEmpty()) {
-                releaseClaimDurably(playerId, delivery.token(), callbackGeneration);
-                return;
-            }
-            markDelivered(playerId, delivery.token());
-            if (delivery.reason() == DeliveryReason.VOID_RETURN && diaryService != null) {
-                diaryService.onVoidReturnDelivered(player, delivery.item());
-            }
-            if (analyticsStore != null) {
-                analyticsStore.record(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE, player.getUniqueId(),
-                        player.getName(), extractDiaryId(item), delivery.reason().name());
-            }
-            if (trackerService != null) {
-                trackerService.trackPlayerInventory(player);
-                trackerService.refreshQueuedDeliveries(playerId, player.getName());
-            }
-            if (diaryService != null) {
-                diaryService.refreshOwnedDiaries(player);
-            }
+                if (!plugin.isEnabled() || callbackGeneration != generation) return;
+                inFlightDeliveries.remove(token);
+                if (failure != null) {
+                    releaseClaimDurably(playerId, token, callbackGeneration);
+                    return;
+                }
+                var current = diaryStore.getDeliveryEntry(token);
+                if (current == null || !current.playerId().equals(playerId)
+                        || current.delivery().lifecycle() != DeliveryLifecycle.CLAIMED) return;
+                Player player = Bukkit.getPlayer(playerId);
+                if (player == null || !player.isOnline()) {
+                    releaseClaimDurably(playerId, token, callbackGeneration);
+                    return;
+                }
+                if (hasDeliveredToken(player, token) || hasReceipt(player, delivery)) {
+                    holdClaim(playerId, token, "REVIEW: existing item or receipt observed; cargo was not reissued");
+                    return;
+                }
+
+                // Inventory#addItem can mutate part of a stack and return leftovers. The diary queue
+                // holds single stacks; use one empty storage slot and never split or merge the cargo.
+                ItemStack item = delivery.item().clone();
+                if (item.getAmount() <= 0 || item.getAmount() > item.getMaxStackSize()) {
+                    holdClaim(playerId, token, "REVIEW: queued cargo is not a valid single stack");
+                    return;
+                }
+                var inventory = player.getInventory();
+                int slot = inventory.firstEmpty();
+                if (slot < 0) {
+                    releaseClaimDurably(playerId, token, callbackGeneration);
+                    return;
+                }
+
+                try {
+                    stampDeliveryToken(item, token);
+                    inventory.setItem(slot, item);
+                    if (!Objects.equals(item, inventory.getItem(slot))) {
+                        holdClaim(playerId, token, "REVIEW: whole-stack insertion could not be verified");
+                        return;
+                    }
+                    player.getPersistentDataContainer().set(receiptKey(token), PersistentDataType.INTEGER, item.getAmount());
+                    // Best effort only. Paper does not report whether player.dat replaced the old file.
+                    player.saveData();
+                } catch (RuntimeException error) {
+                    holdClaim(playerId, token, "REVIEW: player inventory or save failed (" + error.getClass().getSimpleName() + ")");
+                    return;
+                }
+                holdClaim(playerId, token, "Awaiting receipt from reloaded player data; cargo will not be reissued");
             });
+        });
+    }
+
+    private void confirmReloadedReceipt(UUID playerId, PendingDelivery delivery) {
+        UUID token = delivery.token();
+        long callbackGeneration = generation;
+        diaryStore.confirmReloadedDeliveryDurably(playerId, token).whenComplete((confirmed, failure) -> {
+            if (failure != null) {
+                plugin.getLogger().warning("Delivery receipt " + token + " could not be committed; original cargo retained for review.");
+            }
+            if (failure != null || !Boolean.TRUE.equals(confirmed) || !plugin.isEnabled()) return;
+            mainThread.execute(() -> {
+                if (!plugin.isEnabled() || callbackGeneration != generation) return;
+                Player player = Bukkit.getPlayer(playerId);
+                if (player == null || !player.isOnline()) return;
+                removeReceipt(player, token);
+                if (delivery.reason() == DeliveryReason.VOID_RETURN && diaryService != null) {
+                    diaryService.onVoidReturnDelivered(player, delivery.item());
+                }
+                if (analyticsStore != null) {
+                    analyticsStore.record(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE, playerId,
+                            player.getName(), extractDiaryId(delivery.item()), delivery.reason().name());
+                }
+                if (trackerService != null) {
+                    trackerService.trackPlayerInventory(player);
+                    trackerService.refreshQueuedDeliveries(playerId, player.getName());
+                }
+                if (diaryService != null) diaryService.refreshOwnedDiaries(player);
+            });
+        });
+    }
+
+    private NamespacedKey receiptKey(UUID token) {
+        return new NamespacedKey(plugin, "delivery_receipt_" + token);
+    }
+
+    private boolean hasReceipt(Player player, PendingDelivery delivery) {
+        var data = player.getPersistentDataContainer();
+        return delivery.token() != null && delivery.item().getAmount() > 0 && data != null
+                && Objects.equals(delivery.item().getAmount(), data.get(receiptKey(delivery.token()), PersistentDataType.INTEGER));
+    }
+
+    private void removeReceipt(Player player, UUID token) {
+        player.getPersistentDataContainer().remove(receiptKey(token));
+    }
+
+    private void holdClaim(UUID playerId, UUID token, String reason) {
+        if (diaryStore.recordClaimedDeliveryStatus(playerId, token, reason)) flushHold(token);
+    }
+
+    private void flushHold(UUID token) {
+        diaryStore.flushDurably().exceptionally(failure -> {
+            plugin.getLogger().warning("Delivery " + token + " is held. Staff status detail could not be saved.");
+            return null;
         });
     }
 
@@ -307,26 +386,6 @@ public final class DeliveryService {
         inFlightDeliveries.clear();
         releaseAttempts.clear();
         diaryStore.flushNowBlocking("delivery claim recovery");
-    }
-
-    private void markDelivered(UUID playerId, UUID deliveryId) {
-        if (diaryStore.markDeliveryDelivered(playerId, deliveryId)) {
-            diaryStore.flushDurably().exceptionally(failure -> {
-                plugin.getLogger().warning("Delivery " + deliveryId
-                        + " was inserted but its DELIVERED audit state could not be persisted.");
-                return null;
-            });
-        }
-    }
-
-    private void confirmPresent(UUID playerId, UUID deliveryId) {
-        if (diaryStore.confirmDeliveryPresent(playerId, deliveryId)) {
-            diaryStore.flushDurably().exceptionally(failure -> {
-                plugin.getLogger().warning("Existing delivery " + deliveryId
-                        + " was found in inventory but confirmation could not be persisted.");
-                return null;
-            });
-        }
     }
 
     private String extractDiaryId(ItemStack item) {

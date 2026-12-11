@@ -9,6 +9,9 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Server;
 import org.bukkit.UnsafeValues;
+import org.bukkit.NamespacedKey;
+import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
@@ -65,7 +68,8 @@ class DeliveryServiceFullInventoryIntegrationTest {
             assertEquals(DeliveryLifecycle.RELEASE_PENDING, f.lifecycle());
             assertTrue(f.store.getPendingDeliveries(f.playerId, 10).isEmpty(),
                     "release-pending delivery must not be eligible");
-            verify(f.inventory, times(1)).addItem(any(ItemStack.class));
+            verify(f.inventory, times(1)).firstEmpty();
+            verify(f.inventory, never()).setItem(anyInt(), any(ItemStack.class));
             verify(f.analytics, never()).record(eq(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE),
                     any(), any(), any(), any());
 
@@ -77,7 +81,8 @@ class DeliveryServiceFullInventoryIntegrationTest {
             f.runAsyncOnForeignThread();
             f.runMain();
             assertEquals(DeliveryLifecycle.RELEASE_PENDING, f.lifecycle());
-            verify(f.inventory, times(2)).addItem(any(ItemStack.class));
+            verify(f.inventory, times(2)).firstEmpty();
+            verify(f.inventory, never()).setItem(anyInt(), any(ItemStack.class));
             verify(f.analytics, never()).record(eq(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE),
                     any(), any(), any(), any());
             f.finishDurableRelease();
@@ -118,7 +123,7 @@ class DeliveryServiceFullInventoryIntegrationTest {
             shutdown.get(1, TimeUnit.SECONDS);
             f.runAllMain();
 
-            verify(f.inventory, never()).addItem(any(ItemStack.class));
+            verify(f.inventory, never()).setItem(anyInt(), any(ItemStack.class));
             verify(f.scheduler, never()).runTaskTimer(eq(f.plugin), any(Runnable.class), anyLong(), anyLong());
             DiaryStore restarted = new DiaryStore(f.plugin);
             restarted.load();
@@ -126,6 +131,134 @@ class DeliveryServiceFullInventoryIntegrationTest {
             assertEquals(f.deliveryId, restarted.getDeliveryEntries().getFirst().delivery().token());
             assertNotEquals(DeliveryLifecycle.DELIVERED,
                     restarted.getDeliveryEntries().getFirst().delivery().lifecycle());
+        }
+    }
+
+    @Test
+    void completeStackIsAvailableNowButOnlyReloadedReceiptMarksDelivered() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            f.queueAndPersist();
+            f.makeRoom();
+            f.service.tick();
+            f.runAsyncOnForeignThread();
+            verify(f.inventory, never()).setItem(anyInt(), any(ItemStack.class));
+            verify(f.player, never()).saveData();
+            f.runMain();
+            assertEquals(DeliveryLifecycle.CLAIMED, f.lifecycle());
+            assertEquals(f.queuedItem, f.slotZero);
+            assertEquals(1, f.savedReceipts.size());
+            verify(f.player).saveData();
+            verify(f.analytics, never()).record(eq(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE),
+                    any(), any(), any(), any());
+            f.runAsyncOnForeignThread(); // persists only the held status
+            f.service.tick();
+            verify(f.inventory, times(1)).setItem(eq(0), any(ItemStack.class));
+
+            DiaryStore restarted = new DiaryStore(f.plugin);
+            restarted.load();
+            assertEquals(DeliveryLifecycle.CLAIMED, restarted.getDeliveryEntry(f.deliveryId).delivery().lifecycle());
+            f.receipts.clear();
+            f.receipts.putAll(f.savedReceipts); // model Paper reading the separately saved player snapshot
+            DeliveryService afterRestart = f.serviceUsing(restarted);
+            afterRestart.reconcileLoadedDeliveries(f.player);
+            f.runAsyncOnForeignThread();
+            verify(f.analytics, never()).record(eq(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE),
+                    any(), any(), any(), any());
+            f.runMain();
+            assertTrue(f.receipts.isEmpty());
+            DiaryStore ledger = new DiaryStore(f.plugin);
+            ledger.load();
+            assertEquals(DeliveryLifecycle.DELIVERED, ledger.getDeliveryEntry(f.deliveryId).delivery().lifecycle());
+            afterRestart.reconcileLoadedDeliveries(f.player);
+            afterRestart.tick();
+            verify(f.inventory, times(1)).setItem(eq(0), any(ItemStack.class));
+            verify(f.analytics, times(1)).record(eq(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE),
+                    any(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void thrownSaveAndSilentLossNeverBecomeDeliveredOrReplayWithoutReceipt() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            f.queueAndPersist();
+            f.makeRoom();
+            doThrow(new IllegalStateException("injected player save failure")).when(f.player).saveData();
+            f.service.tick();
+            f.runAsyncOnForeignThread();
+            f.runMain();
+            f.runAsyncOnForeignThread();
+            assertNotNull(f.slotZero);
+            assertTrue(f.savedReceipts.isEmpty());
+            assertEquals(DeliveryLifecycle.CLAIMED, f.lifecycle());
+            assertTrue(f.store.getDeliveryEntry(f.deliveryId).delivery().lastPersistenceError().startsWith("REVIEW:"));
+
+            DiaryStore restarted = new DiaryStore(f.plugin);
+            restarted.load();
+            f.receipts.clear(); // also models the void save API returning but writing nothing
+            DeliveryService afterRestart = f.serviceUsing(restarted);
+            afterRestart.reconcileLoadedDeliveries(f.player);
+            f.runAsyncOnForeignThread();
+            assertFalse(restarted.retryDeliveryDurably(f.deliveryId).join());
+            assertEquals(DeliveryLifecycle.CLAIMED, restarted.getDeliveryEntry(f.deliveryId).delivery().lifecycle());
+            afterRestart.tick();
+            verify(f.inventory, times(1)).setItem(eq(0), any(ItemStack.class));
+            verify(f.analytics, never()).record(eq(DiaryAnalyticsEventType.DELIVERED_FROM_QUEUE),
+                    any(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void voidSaveReturningWithoutWritingDataDoesNotProveDelivery() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            f.queueAndPersist();
+            f.makeRoom();
+            doNothing().when(f.player).saveData(); // Paper may swallow the persistence failure
+            f.service.tick();
+            f.runAsyncOnForeignThread();
+            f.runMain();
+            f.runAsyncOnForeignThread();
+            assertFalse(f.receipts.isEmpty());
+            assertTrue(f.savedReceipts.isEmpty());
+            DiaryStore restarted = new DiaryStore(f.plugin);
+            restarted.load();
+            f.receipts.clear();
+            f.serviceUsing(restarted).reconcileLoadedDeliveries(f.player);
+            f.runAsyncOnForeignThread();
+            assertEquals(DeliveryLifecycle.CLAIMED, restarted.getDeliveryEntry(f.deliveryId).delivery().lifecycle());
+            assertFalse(restarted.retryDeliveryDurably(f.deliveryId).join());
+        }
+    }
+
+    @Test
+    void legacyReleasePendingWithNoPreInsertionProofDoesNotRequeueOnRestart() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            f.queueAndPersist();
+            var file = temp.resolve("diaries.yml");
+            String yaml = java.nio.file.Files.readString(file);
+            assertTrue(yaml.contains("lifecycle: QUEUED"));
+            java.nio.file.Files.writeString(file, yaml.replace("lifecycle: QUEUED", "lifecycle: RELEASE_PENDING"));
+            DiaryStore restarted = new DiaryStore(f.plugin);
+            restarted.load();
+            assertFalse(restarted.recoverInterruptedDeliveryReleases().join());
+            assertFalse(restarted.retryDeliveryDurably(f.deliveryId).join());
+            assertEquals(DeliveryLifecycle.RELEASE_PENDING, restarted.getDeliveryEntry(f.deliveryId).delivery().lifecycle());
+            assertTrue(restarted.getPendingDeliveries(f.playerId, 2).isEmpty());
+        }
+    }
+
+    @Test
+    void disconnectBeforeInventoryWriteReleasesOnlyThatSafeClaim() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            f.queueAndPersist();
+            f.makeRoom();
+            f.service.tick();
+            f.runAsyncOnForeignThread();
+            when(f.player.isOnline()).thenReturn(false);
+            f.runMain();
+            assertEquals(DeliveryLifecycle.RELEASE_PENDING, f.lifecycle());
+            verify(f.inventory, never()).setItem(anyInt(), any(ItemStack.class));
+            f.finishDurableRelease();
+            assertEquals(DeliveryLifecycle.QUEUED, f.lifecycle());
         }
     }
 
@@ -146,6 +279,10 @@ class DeliveryServiceFullInventoryIntegrationTest {
         final Player player = mock(Player.class);
         final PlayerInventory inventory = mock(PlayerInventory.class);
         final Inventory enderChest = mock(Inventory.class);
+        final PersistentDataContainer pdc = mock(PersistentDataContainer.class);
+        final HashMap<NamespacedKey, Integer> receipts = new HashMap<>();
+        final HashMap<NamespacedKey, Integer> savedReceipts = new HashMap<>();
+        ItemStack slotZero;
         final DiaryAnalyticsStore analytics = mock(DiaryAnalyticsStore.class);
         final Deque<Runnable> async = new ArrayDeque<>();
         final Deque<Runnable> main = new ArrayDeque<>();
@@ -160,6 +297,7 @@ class DeliveryServiceFullInventoryIntegrationTest {
             queuedItem = new ItemStack(Material.WRITABLE_BOOK);
             ItemFactory itemFactory = Bukkit.getItemFactory();
             UnsafeValues unsafeValues = Bukkit.getUnsafe();
+            when(plugin.namespace()).thenReturn("diarykeeper");
             when(plugin.getDataFolder()).thenReturn(dataFolder.toFile());
             when(plugin.getServer()).thenReturn(server);
             when(plugin.getConfig()).thenReturn(config);
@@ -181,24 +319,37 @@ class DeliveryServiceFullInventoryIntegrationTest {
             when(player.isOnline()).thenReturn(true);
             when(player.getInventory()).thenReturn(inventory);
             when(player.getEnderChest()).thenReturn(enderChest);
+            when(player.getPersistentDataContainer()).thenReturn(pdc);
+            when(pdc.get(any(NamespacedKey.class), eq(PersistentDataType.INTEGER))).thenAnswer(call -> receipts.get(call.getArgument(0)));
+            doAnswer(call -> { receipts.put(call.getArgument(0), call.getArgument(2)); return null; })
+                    .when(pdc).set(any(NamespacedKey.class), eq(PersistentDataType.INTEGER), anyInt());
+            doAnswer(call -> { receipts.remove(call.getArgument(0)); return null; }).when(pdc).remove(any(NamespacedKey.class));
+            doAnswer(call -> { savedReceipts.clear(); savedReceipts.putAll(receipts); return null; }).when(player).saveData();
+            when(inventory.getItem(0)).thenAnswer(call -> slotZero);
+            doAnswer(call -> { slotZero = call.getArgument(1); return null; }).when(inventory).setItem(eq(0), any(ItemStack.class));
             when(inventory.getContents()).thenReturn(new ItemStack[0]);
             when(enderChest.getContents()).thenReturn(new ItemStack[0]);
-            when(inventory.addItem(any(ItemStack.class))).thenAnswer(call -> {
-                HashMap<Integer, ItemStack> leftovers = new HashMap<>();
-                leftovers.put(0, call.getArgument(0));
-                return leftovers;
-            });
+            when(inventory.firstEmpty()).thenReturn(-1);
             bukkit = mockStatic(Bukkit.class);
             bukkit.when(() -> Bukkit.getPlayer(playerId)).thenReturn(player);
             bukkit.when(Bukkit::getScheduler).thenReturn(scheduler);
             bukkit.when(Bukkit::getItemFactory).thenReturn(itemFactory);
             bukkit.when(Bukkit::getUnsafe).thenReturn(unsafeValues);
             store = new DiaryStore(plugin);
-            service = new DeliveryService(plugin, store, new DeliveryService.MainThreadExecutor() {
+            service = serviceUsing(store);
+        }
+
+        void makeRoom() {
+            when(inventory.firstEmpty()).thenReturn(0);
+        }
+
+        DeliveryService serviceUsing(DiaryStore target) {
+            var result = new DeliveryService(plugin, target, new DeliveryService.MainThreadExecutor() {
                 @Override public void execute(Runnable task) { main.addLast(task); }
                 @Override public void executeLater(Runnable task, long delayTicks) { main.addLast(task); }
             });
-            service.setAnalyticsStore(analytics);
+            result.setAnalyticsStore(analytics);
+            return result;
         }
 
         void queueAndPersist() throws Exception {

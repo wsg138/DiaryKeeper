@@ -88,3 +88,20 @@ IDs remain available through the configured audit/watch retention period.
 ```powershell
 mvn clean verify
 ```
+
+
+### Interrupted inventory deliveries
+
+DiaryKeeper saves the queue claim before handing over one complete stack. It never
+partially adds a stack to a full inventory. The stack and a recipient-specific
+receipt are written to the same player save; Paper's save call does not return a
+success receipt. A delivery is confirmed only when that receipt is read from
+reloaded player data at the player's next join. This can delay the return notice
+and analytics even though the item is already available.
+
+Staff can use `/diary deliveries list review` and `/diary deliveries status <id>`.
+An interrupted claim without reloaded proof is not reissued automatically or by
+the ordinary Retry button. A release explicitly recorded before any inventory
+write is safe to retry; legacy uncertain releases are held for review. Check the
+recipient's saved state and tracked item locations before a manual resolution.
+The absence of a receipt is not proof that an item was never handed over.

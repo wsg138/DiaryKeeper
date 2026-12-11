@@ -6,6 +6,7 @@ import com.p2wn.diary.data.PurgeDestination;
 import com.p2wn.diary.data.PurgeOperation;
 import com.p2wn.diary.data.DeliveryEntry;
 import com.p2wn.diary.data.DeliveryLifecycle;
+import com.p2wn.diary.data.DiaryStore;
 import com.p2wn.diary.data.IdentityResolution;
 import com.p2wn.diary.logic.DiaryService;
 import org.bukkit.Bukkit;
@@ -118,6 +119,10 @@ public final class DiaryCommand implements CommandExecutor, TabCompleter {
         }
         if (args.length < 4) { sender.sendMessage("Usage: /diary deliveries resolve <id> <retry|delivered|cancel>"); return true; }
         String deliveryAction = args[3].toLowerCase(Locale.ROOT);
+        if ("retry".equals(deliveryAction) && !DiaryStore.canRetryDelivery(entry.delivery())) {
+            sender.sendMessage("No safe retry: inspect the recipient's saved delivery evidence before resolving this entry.");
+            return true;
+        }
         CompletableFuture<Boolean> result = switch (deliveryAction) {
             case "retry" -> plugin.diaryStore().retryDeliveryDurably(deliveryId);
             case "delivered" -> plugin.diaryStore().markDeliveryDeliveredDurably(deliveryId);
@@ -149,6 +154,8 @@ public final class DiaryCommand implements CommandExecutor, TabCompleter {
         return "§e" + entry.delivery().token() + " §f" + name + " " + entry.playerId()
                 + " §7diary=" + diaryId + " reason=" + entry.delivery().reason()
                 + " state=" + entry.delivery().lifecycle()
+                + (!DiaryStore.canRetryDelivery(entry.delivery()) && entry.delivery().lifecycle() != DeliveryLifecycle.DELIVERED
+                        ? " [no safe retry]" : "")
                 + " created=" + age(now, entry.delivery().createdAt())
                 + " claimed=" + age(now, entry.delivery().claimedAt()) + error;
     }
@@ -171,6 +178,8 @@ public final class DiaryCommand implements CommandExecutor, TabCompleter {
             case "queued" -> entry.delivery().lifecycle() == DeliveryLifecycle.QUEUED;
             case "claimed" -> entry.delivery().lifecycle() == DeliveryLifecycle.CLAIMED
                     || entry.delivery().lifecycle() == DeliveryLifecycle.RELEASE_PENDING;
+            case "review" -> entry.delivery().lifecycle() != DeliveryLifecycle.DELIVERED
+                    && !DiaryStore.canRetryDelivery(entry.delivery());
             case "delivered" -> entry.delivery().lifecycle() == DeliveryLifecycle.DELIVERED;
             case "all" -> true;
             default -> entry.delivery().lifecycle() != DeliveryLifecycle.DELIVERED;

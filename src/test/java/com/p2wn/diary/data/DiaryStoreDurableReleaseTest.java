@@ -153,6 +153,47 @@ class DiaryStoreDurableReleaseTest {
         }
     }
 
+    @Test
+    void failedReceiptCommitRetainsClaimCargoAndNeverAllowsBlindRetry() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            f.persistClaim();
+            assertFalse(f.store.confirmReloadedDeliveryDurably(UUID.randomUUID(), f.delivery).join());
+            f.writer.failuresRemaining = 1;
+            var failed = f.store.confirmReloadedDeliveryDurably(f.player, f.delivery);
+            CompletableFuture.runAsync(f::runAsync).get(1, TimeUnit.SECONDS);
+            assertFalse(failed.isDone());
+            f.runMain();
+            assertThrows(CompletionException.class, failed::join);
+            assertEquals(DeliveryLifecycle.CLAIMED, f.lifecycle());
+            assertFalse(f.store.retryDeliveryDurably(f.delivery).join());
+            assertNotNull(f.store.getDeliveryEntry(f.delivery).delivery().item());
+
+            var recovered = f.store.confirmReloadedDeliveryDurably(f.player, f.delivery);
+            f.runAsync();
+            assertTrue(recovered.join());
+            assertEquals("DELIVERED", f.writer.lastLifecycle);
+            assertFalse(f.store.confirmReloadedDeliveryDurably(f.player, f.delivery).join());
+        }
+    }
+
+    @Test
+    void snapshotQueuedBehindAnExistingWriteWaitsForMainThread() throws Exception {
+        try (Fixture f = new Fixture(temp)) {
+            var first = f.store.flushDurably();
+            assertTrue(f.store.claimDelivery(f.player, f.delivery));
+            var second = f.store.flushDurably();
+            CompletableFuture.runAsync(f::runAsync).get(1, TimeUnit.SECONDS);
+            assertTrue(first.isDone());
+            assertFalse(second.isDone());
+            assertEquals("QUEUED", f.writer.lastLifecycle);
+            assertTrue(f.async.isEmpty(), "file worker must not create a staged Bukkit snapshot");
+            f.runMain();
+            f.runAsync();
+            assertTrue(second.isDone());
+            assertEquals("CLAIMED", f.writer.lastLifecycle);
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final Plugin plugin = mock(Plugin.class);
         final BukkitScheduler scheduler = mock(BukkitScheduler.class);

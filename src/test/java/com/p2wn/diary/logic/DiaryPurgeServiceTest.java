@@ -501,7 +501,9 @@ class DiaryPurgeServiceTest {
         when(store.getPendingDeliveries(playerId, 2)).thenReturn(List.of(pending));
         when(player.isOnline()).thenReturn(true);
         when(player.getInventory()).thenReturn(inventory);
-        when(inventory.addItem(diary)).thenReturn(new java.util.HashMap<>(Map.of(0, diary)));
+        when(diary.getAmount()).thenReturn(1);
+        when(diary.getMaxStackSize()).thenReturn(1);
+        when(inventory.firstEmpty()).thenReturn(-1);
         DeliveryService service = new DeliveryService(plugin, store);
         try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
             bukkit.when(() -> Bukkit.getPlayer(playerId)).thenReturn(player);
@@ -512,7 +514,8 @@ class DiaryPurgeServiceTest {
             });
             service.tick();
         }
-        verify(inventory).addItem(diary);
+        verify(inventory).firstEmpty();
+        verify(inventory, never()).setItem(anyInt(), any());
         verify(store).releaseDeliveryClaimDurably(playerId, deliveryId);
     }
 
@@ -554,8 +557,8 @@ class DiaryPurgeServiceTest {
             service.tick();
         }
 
-        verify(store).confirmDeliveryPresent(playerId, token);
-        verify(inventory, never()).addItem(any());
+        verify(store).holdUnprovenQueuedDelivery(playerId, token);
+        verify(inventory, never()).setItem(anyInt(), any());
     }
 
     @Test

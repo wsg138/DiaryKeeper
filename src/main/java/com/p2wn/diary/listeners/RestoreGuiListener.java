@@ -518,14 +518,14 @@ public final class RestoreGuiListener implements Listener {
         inventory.setItem(13, deliveryItem(entry));
 
         if (entry.delivery().lifecycle() != DeliveryLifecycle.DELIVERED) {
-            inventory.setItem(20, button(Material.CLOCK,
-                    title("Retry Delivery", NamedTextColor.YELLOW),
-                    List.of(
-                            text("Releases a stuck claim when necessary", NamedTextColor.GRAY),
-                            text("and asks the delivery worker to try again.", NamedTextColor.GRAY),
-                            blank(),
-                            click("Click to retry")
-                    )));
+            if (com.p2wn.diary.data.DiaryStore.canRetryDelivery(entry.delivery())) {
+                inventory.setItem(20, button(Material.CLOCK, title("Retry Delivery", NamedTextColor.YELLOW),
+                        List.of(text("No inventory write is outstanding.", NamedTextColor.GRAY), click("Click to retry"))));
+            } else {
+                inventory.setItem(20, button(Material.PAPER, title("Receipt review", NamedTextColor.YELLOW),
+                        List.of(text("This delivery may already have been inserted.", NamedTextColor.GRAY),
+                                text("Do not reissue without separate evidence.", NamedTextColor.GRAY))));
+            }
             inventory.setItem(22, button(Material.LIME_CONCRETE,
                     title("Mark Delivered", NamedTextColor.GREEN),
                     List.of(
@@ -575,6 +575,10 @@ public final class RestoreGuiListener implements Listener {
     }
 
     private void retryDelivery(Player player, TrackedDiaryRecord record, DeliveryEntry entry) {
+        if (!com.p2wn.diary.data.DiaryStore.canRetryDelivery(entry.delivery())) {
+            player.sendMessage("No safe retry: inspect the saved delivery evidence first.");
+            return;
+        }
         UUID deliveryId = entry.delivery().token();
         plugin.diaryStore().retryDeliveryDurably(deliveryId).whenComplete((changed, failure) -> {
             if (!plugin.isEnabled()) {
