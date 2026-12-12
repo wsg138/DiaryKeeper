@@ -19,6 +19,7 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.logging.Level;
 import java.util.function.ToLongFunction;
+import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -39,9 +40,10 @@ class DiarySnapshotPhaseTest {
         DiaryStore store = new DiaryStore(plugin(logger, false), yaml -> { }, cache);
         ItemStack original = item(1);
         ItemStack changed = item(2);
-        UUID firstOwner = new UUID(0L, 1L);
-        for (int i = 1; i <= 2_325; i++) {
-            UUID owner = new UUID(0L, i);
+        List<UUID> owners = fixtureIds(0L, 2_325);
+        UUID firstOwner = owners.getFirst();
+        for (int i = 1; i <= owners.size(); i++) {
+            UUID owner = owners.get(i - 1);
             store.markIssued(owner);
             store.recordDiaryEdit(owner);
             store.updateTrackedSnapshot(store.getOrCreateDiaryId(owner), owner, "owner-" + i, original);
@@ -49,8 +51,8 @@ class DiarySnapshotPhaseTest {
         for (int i = 0; i < 19; i++) {
             store.updateTrackedSnapshot("historical-" + i, firstOwner, "first-owner", original);
         }
-        for (int i = 1; i <= 7; i++) {
-            store.queueDelivery(firstOwner, DeliveryReason.VOID_RETURN, original, new UUID(1L, i));
+        for (UUID token : fixtureIds(1L, 7)) {
+            store.queueDelivery(firstOwner, DeliveryReason.VOID_RETURN, original, token);
         }
 
         store.flushIfDirty();
@@ -67,6 +69,7 @@ class DiarySnapshotPhaseTest {
             edited.add(assertCounts(store, 1));
         }
 
+        assertEquals(2_351L + 30, cache.misses(), "Only the cold capture and one item per edit should miss");
         System.out.println("DiaryKeeper large-state synthetic phase fixture (no disk, stub item codec; "
                 + "p50/p95 in microseconds for 30 samples per warm mode):");
         System.out.println("one new cold capture: " + cold);
@@ -111,6 +114,10 @@ class DiarySnapshotPhaseTest {
         assertTrue(phases.getFirst().endsWith("blocking=true success=true"));
         assertTrue(phases.getLast().contains("encodings=1"));
         assertTrue(phases.getLast().matches(".*snapshotCopyUs=[0-9]+.*writeUs=[0-9]+ blocking=false success=true"));
+    }
+
+    private static List<UUID> fixtureIds(long namespace, int count) {
+        return LongStream.rangeClosed(1, count).mapToObj(i -> new UUID(namespace, i)).toList();
     }
 
     private Plugin plugin(Logger logger, boolean reportPhases) {
