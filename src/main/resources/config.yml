@@ -3,7 +3,7 @@ config-version: 4
 #
 # Notes:
 # - Diaries stay WRITABLE_BOOK items forever unless you intentionally redesign that behavior in code.
-# - The plugin keeps text validation strict ASCII-only to reduce book-ban style abuse.
+# - Minecraft/Paper book limits still apply when the optional ASCII-only filter is off.
 # - Delivery fallback is queue-only. If a player is offline or full, the diary waits safely.
 
 give-on-first-join: true
@@ -11,6 +11,9 @@ give-on-first-join: true
 # Editing / signing
 allow-signing: false
 owner-only-edit: true
+# Turn this on to accept only standard English keyboard characters in diary edits.
+# Off by default: smart punctuation and other languages are allowed without rewriting them.
+ascii-only-editing: false
 
 restrictions:
   enderchest: true

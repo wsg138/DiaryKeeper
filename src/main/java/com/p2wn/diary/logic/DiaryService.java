@@ -207,18 +207,12 @@ public final class DiaryService {
         }
 
         BookMeta newMeta = event.getNewBookMeta();
-        if (!DiaryTextValidator.isAllowedBookText(newMeta.getTitle())) {
+        boolean asciiOnly = configManager.cfg().getBoolean("ascii-only-editing", false);
+        if (!DiaryTextValidator.isAllowedBookText(newMeta.getTitle(), asciiOnly)
+                || newMeta.getPages().stream().anyMatch(page -> !DiaryTextValidator.isAllowedBookText(page, asciiOnly))) {
             event.setCancelled(true);
-            event.getPlayer().sendMessage(configManager.msg("ascii-only"));
+            event.getPlayer().sendMessage(configManager.msg(asciiOnly ? "ascii-only" : "invalid-book-text"));
             return true;
-        }
-
-        for (String page : newMeta.getPages()) {
-            if (!DiaryTextValidator.isAllowedBookText(page)) {
-                event.setCancelled(true);
-                event.getPlayer().sendMessage(configManager.msg("ascii-only"));
-                return true;
-            }
         }
 
         if (event.isSigning()) {

@@ -88,3 +88,10 @@ IDs remain available through the configured audit/watch retention period.
 ```powershell
 mvn clean verify
 ```
+
+### Diary text
+
+Diary edits accept Unicode by default, including smart punctuation and other languages.
+Set **ascii-only-editing: true** in **config.yml** to restore the old ASCII-only mode.
+The setting also defaults to off if it is missing from an existing config.
+Minecraft/Paper book limits, the ownership check and the signing restriction are unchanged.
