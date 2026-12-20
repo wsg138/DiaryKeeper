@@ -22,6 +22,7 @@ import com.p2wn.diary.listeners.ItemProtectionListener;
 import com.p2wn.diary.listeners.JoinListener;
 import com.p2wn.diary.listeners.LumaGuildVaultGuardListener;
 import com.p2wn.diary.listeners.MetaGuardListener;
+import com.p2wn.diary.listeners.ReaderBookListener;
 import com.p2wn.diary.listeners.RestoreGuiListener;
 import com.p2wn.diary.listeners.ShulkerGuardListener;
 import com.p2wn.diary.logic.DeliveryService;
@@ -289,6 +290,7 @@ public final class DiaryPlugin extends JavaPlugin {
         pluginManager.registerEvents(new JoinListener(this), this);
         pluginManager.registerEvents(new DiaryAnalyticsListener(this), this);
         pluginManager.registerEvents(new EditListener(this), this);
+        pluginManager.registerEvents(new ReaderBookListener(), this);
         pluginManager.registerEvents(new InventoryOpenListener(this), this);
         pluginManager.registerEvents(new ItemProtectionListener(this), this);
         pluginManager.registerEvents(new DropTrackListener(this), this);
